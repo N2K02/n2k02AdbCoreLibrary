@@ -58,15 +58,15 @@ class RenderedLayoutTest {
         val bitmap = compose.onRoot().captureToImage().asAndroidBitmap()
         val elapsed = System.nanoTime() - started
         assertTrue(bitmap.width > 0 && bitmap.height > 0)
-        val colors = (0..9).flatMap { y -> (0..9).map { x ->
-            bitmap.getPixel(x * (bitmap.width - 1) / 9, y * (bitmap.height - 1) / 9)
-        } }.toSet()
-        assertTrue("Rendered surface must not be blank", colors.size > 1)
         val module = File("adb-core").takeIf { it.isDirectory } ?: File(".")
         val directory = File(module, "build/reports/ui-screenshots").apply { mkdirs() }
         File(directory, "$name.png").outputStream().use {
             assertTrue(bitmap.compress(Bitmap.CompressFormat.PNG, 100, it))
         }
+        // Inspect all pixels: a minimal header may occupy none of a coarse grid.
+        val pixels = IntArray(bitmap.width * bitmap.height)
+        bitmap.getPixels(pixels, 0, bitmap.width, 0, 0, bitmap.width, bitmap.height)
+        assertTrue("Rendered surface must not be blank", pixels.any { it != pixels[0] })
         File(directory, "$name.txt").writeText(
             "renderer=Robolectric-native API 35\nfontScale=$fontScale\nwidth=${bitmap.width}\nheight=${bitmap.height}\ncaptureNanos=$elapsed\n"
         )
