@@ -54,6 +54,14 @@ This comment ends your claim. Stop with the branch building, or say in the note 
 - Show each page's title once. Add no Logs page: logs belong in McpAdbAndroidLogger.
 - In the apps, use free services only, with no paid or signed-in providers. Developer tools, such as GitHub or Cloudflare, may need a sign-in, and their keys stay out of the repository.
 
+## Rust and Android native components
+
+- Prefer Rust as the primary option for new native, systems-level and performance-critical components where it fits (for example media and file parsing, audio processing, network protocols, streaming, bounded buffers and log processing). Prefer safe Rust over new C/C++ or Kotlin implementations of suitable native work.
+- Keep Kotlin and Jetpack Compose for Android UI, framework APIs, lifecycle, permission handling, services and platform integrations. Do not rewrite stable Kotlin or C/C++ merely to change language; preserve hardware-accelerated paths and existing user-visible behavior.
+- Keep JNI/FFI interfaces small, batched and checked. Use safe Rust by default, document any necessary unsafe boundary, bound untrusted inputs and allocations, and ensure errors and panics never cross FFI. Preserve a correct fallback or fail safely if a native library is unavailable.
+- Pin the Rust toolchain, NDK and dependencies, commit Cargo.lock for reproducible app builds, preserve every existing Android ABI and 16 KB native-library alignment. Avoid unnecessary native dependencies.
+- Add native unit, malformed-input, parity and regression tests; verify actual native execution in a release Android emulator and relevant architecture builds. Measure CPU, memory, throughput/latency, startup and APK size against the existing implementation before claiming gains. Real-device battery and hardware benefits must be measured, not assumed.
+
 ## Never in this repository
 
 This repository is public, and so are its pull request comments. Put no keys, tokens, signing files, device IDs, phone numbers, other personal identifiers or private logs in code, comments or hand-over notes.
