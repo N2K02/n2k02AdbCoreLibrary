@@ -522,4 +522,136 @@ class AdbCoreTest {
         assertTrue(gate.mayAttempt(37124))
     }
 
+
+    private class LateWire : AdbWire {
+        override var connected = false
+        override var mode = AdbTransportMode.NONE
+        val entering = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val resume = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val firstClose = kotlinx.coroutines.CompletableDeferred<Unit>()
+        var holdConnect = false
+        var holdUid = false
+        var cancelUid = false
+        var holdPromotion = false
+        var uidChecks = 0
+        var actions = 0
+        var connects = 0
+        override suspend fun pair(port: Int, code: String) = true
+        override suspend fun connectTls(port: Int): Boolean {
+            connects++
+            if (holdConnect) { entering.complete(Unit); resume.await() }
+            // Simulate a blocking library operation returning success after close.
+            connected = true
+            mode = AdbTransportMode.WIRELESS_TLS
+            return true
+        }
+        override suspend fun connectTcp() = false
+        override suspend fun run(command: String, timeoutMs: Long): String {
+            if (command == "id -u") {
+                uidChecks++
+                if (cancelUid) throw kotlinx.coroutines.CancellationException("synthetic cancelled probe")
+                if (holdUid) { entering.complete(Unit); resume.await() }
+                return "2000"
+            }
+            actions++
+            return "synthetic output"
+        }
+        override suspend fun switchToTcp(): Boolean {
+            if (holdPromotion) { entering.complete(Unit); resume.await() }
+            return true
+        }
+        override suspend fun switchToUsb() = true
+        override suspend fun close() {
+            connected = false; mode = AdbTransportMode.NONE
+            firstClose.complete(Unit)
+        }
+    }
+
+    @Test fun stopDuringLateTlsOpenCannotVerifyOrLeaveAConnection() = runBlocking {
+        val wire = LateWire().apply { holdConnect = true }
+        val prefs = MemoryPrefs().apply { tlsPort = 37000; setEnabled(AdbOption.TCP_5555, false) }
+        val core = AdbCore(wire, prefs, Discovery(), listenerAvailable = { false })
+        try {
+            val retry = async { core.retry() }
+            kotlinx.coroutines.withTimeout(5_000) { wire.entering.await() }
+            val stop = async { core.stop() }
+            kotlinx.coroutines.withTimeout(5_000) { wire.firstClose.await() }
+            wire.resume.complete(Unit)
+            assertFalse(kotlinx.coroutines.withTimeout(5_000) { retry.await() })
+            kotlinx.coroutines.withTimeout(5_000) { stop.await() }
+            assertFalse(wire.connected)
+            assertEquals(0, wire.uidChecks)
+            assertEquals(1, wire.connects)
+            assertFalse(prefs.wasAuthorized())
+            assertTrue(prefs.manuallyStopped())
+            assertEquals(AdbPhase.STOPPED, core.state.value.phase)
+        } finally { wire.resume.complete(Unit); core.quit() }
+    }
+
+    @Test fun stopWhileUidProofIsPendingBlocksTheUserCommand() = runBlocking {
+        val wire = LateWire()
+        val prefs = MemoryPrefs().apply { tlsPort = 37000; setEnabled(AdbOption.TCP_5555, false) }
+        val core = AdbCore(wire, prefs, Discovery(), listenerAvailable = { false })
+        try {
+            assertTrue(core.retry())
+            wire.holdUid = true
+            val command = async { runCatching { core.execVerified("echo synthetic") } }
+            kotlinx.coroutines.withTimeout(5_000) { wire.entering.await() }
+            val stop = async { core.stop() }
+            kotlinx.coroutines.withTimeout(5_000) { wire.firstClose.await() }
+            wire.resume.complete(Unit)
+            assertTrue(kotlinx.coroutines.withTimeout(5_000) { command.await() }.isFailure)
+            kotlinx.coroutines.withTimeout(5_000) { stop.await() }
+            assertEquals(0, wire.actions)
+            assertFalse(wire.connected)
+        } finally { wire.resume.complete(Unit); core.quit() }
+    }
+
+    @Test fun cancelledHealthProbeIsNotInterpretedAsDisconnected() = runBlocking {
+        val wire = LateWire()
+        val prefs = MemoryPrefs().apply { tlsPort = 37000; setEnabled(AdbOption.TCP_5555, false) }
+        val core = AdbCore(wire, prefs, Discovery(), listenerAvailable = { false })
+        try {
+            assertTrue(core.retry())
+            wire.cancelUid = true
+            try { core.probeVerifiedShell(); fail("Cancelled probe was converted to a health result") }
+            catch (_: kotlinx.coroutines.CancellationException) { }
+            assertEquals(1, wire.connects)
+        } finally { core.quit() }
+    }
+
+    @Test fun stopDuringTcpPromotionDoesNotWaitForOrRestartListener() = runBlocking {
+        val wire = LateWire().apply { holdPromotion = true }
+        val prefs = MemoryPrefs().apply { tlsPort = 37000; setEnabled(AdbOption.TCP_5555, true) }
+        val core = AdbCore(wire, prefs, Discovery(), listenerAvailable = { false })
+        try {
+            val retry = async { core.retry() }
+            kotlinx.coroutines.withTimeout(5_000) { wire.entering.await() }
+            val stop = async { core.stop() }
+            kotlinx.coroutines.withTimeout(5_000) { wire.firstClose.await() }
+            wire.resume.complete(Unit)
+            assertFalse(kotlinx.coroutines.withTimeout(5_000) { retry.await() })
+            kotlinx.coroutines.withTimeout(5_000) { stop.await() }
+            assertFalse(wire.connected)
+            assertEquals(AdbPhase.STOPPED, core.state.value.phase)
+        } finally { wire.resume.complete(Unit); core.quit() }
+    }
+
+    @Test fun idleDisconnectAlsoRetiresLateConnectionWithoutSavingStop() = runBlocking {
+        val wire = LateWire().apply { holdConnect = true }
+        val prefs = MemoryPrefs().apply { tlsPort = 37000; setEnabled(AdbOption.TCP_5555, false) }
+        val core = AdbCore(wire, prefs, Discovery(), listenerAvailable = { false })
+        try {
+            val retry = async { core.retry() }
+            kotlinx.coroutines.withTimeout(5_000) { wire.entering.await() }
+            val idle = async { core.disconnectIdle() }
+            kotlinx.coroutines.withTimeout(5_000) { wire.firstClose.await() }
+            wire.resume.complete(Unit)
+            kotlinx.coroutines.withTimeout(5_000) { retry.await(); idle.await() }
+            assertFalse(wire.connected)
+            assertFalse(prefs.manuallyStopped())
+            assertEquals(AdbPhase.IDLE, core.state.value.phase)
+        } finally { wire.resume.complete(Unit); core.quit() }
+    }
+
 }
