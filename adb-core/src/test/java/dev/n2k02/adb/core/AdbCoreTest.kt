@@ -196,6 +196,16 @@ class AdbCoreTest {
         assertTrue(prefs.manuallyStopped())
         assertEquals(AdbPhase.STOPPED, core.state.value.phase)
         assertFalse(core.retry(auto = true))
+        val scans = discovery.started
+        val closes = wire.closeCount
+        core.enterPage()
+        core.acquireService()
+        core.beginAutomaticPairingDiscovery()
+        assertFalse(core.retry(auto = false))
+        assertFalse(core.startAfterBoot())
+        assertEquals(scans, discovery.started)
+        assertEquals(closes, wire.closeCount)
+        assertEquals(AdbPhase.STOPPED, core.state.value.phase)
     }
 
     @Test fun healthProbeSerializesWithVerifiedCommand() = runBlocking {

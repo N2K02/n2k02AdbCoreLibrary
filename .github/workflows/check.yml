@@ -24,3 +24,10 @@ jobs:
           "$SDKMANAGER" "platforms;android-37.0" "build-tools;37.0.0"
       - name: Unit tests, lint and library release
         run: gradle :adb-core:testDebugUnitTest :adb-core:lintDebug :adb-core:assembleRelease --stacktrace
+      - name: Upload rendered UI evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: adb-core-rendered-ui
+          path: adb-core/build/reports/ui-screenshots/
+          if-no-files-found: error
