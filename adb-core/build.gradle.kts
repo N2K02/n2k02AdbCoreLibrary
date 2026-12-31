@@ -6,7 +6,7 @@ plugins {
 }
 android {
     namespace = "dev.n2k02.adb.core"
-    compileSdk { version = release(37) { minorApiLevel = 0 } }
+    compileSdk { version = release(37) { minorApiLevel = 2 } }
     defaultConfig { minSdk = 26 }
     buildFeatures { compose = true }
     publishing { singleVariant("release") { withSourcesJar() } }
@@ -14,18 +14,25 @@ android {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
-    testOptions { unitTests.isReturnDefaultValues = true }
+    testOptions { unitTests {
+        isReturnDefaultValues = true
+        isIncludeAndroidResources = true
+    } }
 }
 dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.11.0")
-    implementation(platform("androidx.compose:compose-bom:2026.09.00"))
+    implementation(platform("androidx.compose:compose-bom:2026.12.00"))
     implementation("androidx.compose.runtime:runtime")
-    implementation("androidx.compose.material3:material3:1.5.0-beta02")
+    implementation("androidx.compose.material3:material3:1.5.0")
     implementation("androidx.compose.material:material-icons-extended")
     implementation("androidx.compose.ui:ui")
-    implementation("androidx.lifecycle:lifecycle-runtime-compose:2.9.4")
+    implementation("androidx.lifecycle:lifecycle-runtime-compose:2.11.1")
     implementation("com.github.MuntashirAkon:libadb-android:3.1.1")
     testImplementation("junit:junit:4.13.2")
+    testImplementation("org.robolectric:robolectric:4.18.1")
+    testImplementation(platform("androidx.compose:compose-bom:2026.12.00"))
+    testImplementation("androidx.compose.ui:ui-test-junit4")
+    debugImplementation("androidx.compose.ui:ui-test-manifest")
     testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.11.0")
 }
 afterEvaluate {
@@ -49,4 +56,28 @@ afterEvaluate {
             }
         }
     }
+}
+
+// Expressive APIs are binary-sensitive. Verify both library variants without forcing
+// downstream consumers to our pin; the host APK must verify its own resolved graph.
+val verifyComposeMaterial3RuntimeAbi = tasks.register("verifyComposeMaterial3RuntimeAbi") {
+    group = "verification"
+    description = "Verify the tested Material3 ABI in compile and runtime classpaths."
+    doLast {
+        val expected = "1.5.0"
+        listOf("debugCompileClasspath", "debugRuntimeClasspath",
+            "releaseCompileClasspath", "releaseRuntimeClasspath").forEach { name ->
+            val selected = configurations.getByName(name).incoming.resolutionResult.allComponents
+                .mapNotNull { it.moduleVersion }
+                .filter { it.group == "androidx.compose.material3" &&
+                    it.name in setOf("material3", "material3-android") }
+                .map { it.version }.distinct()
+            check(selected == listOf(expected)) {
+                "$name selected Material3 $selected; expected $expected. Update the pin and ABI checks together."
+            }
+        }
+    }
+}
+tasks.matching { it.name == "preBuild" || it.name == "check" }.configureEach {
+    dependsOn(verifyComposeMaterial3RuntimeAbi)
 }
