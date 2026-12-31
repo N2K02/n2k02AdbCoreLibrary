@@ -74,6 +74,12 @@ jobs:
           target: google_apis
           disable-animations: true
           script: bash scripts/native-smoke.sh
+      - name: Upload rendered UI evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: adb-core-rendered-ui
+          path: adb-core/build/reports/ui-screenshots/
+          if-no-files-found: error
       - name: Publish exact validated immutable package (approved lane only)
         if: inputs.publish_mode != 'none'
         env:
@@ -105,13 +111,6 @@ jobs:
             *) echo "Package check unavailable: HTTP $status" >&2; exit 1 ;;
           esac
           echo "Verified published dev.n2k02:adb-core:$ADB_VERSION with $(sha256sum "$aar" | cut -d ' ' -f1)" >> "$GITHUB_STEP_SUMMARY"
-      - name: Upload rendered UI evidence
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: adb-core-rendered-ui
-          path: adb-core/build/reports/ui-screenshots/
-          if-no-files-found: error
       - name: Upload exact validated AAR and native smoke evidence
         if: always()
         uses: actions/upload-artifact@v4

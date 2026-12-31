@@ -10,7 +10,7 @@ android {
     namespace = "dev.n2k02.adb.core"
     compileSdk { version = release(37) { minorApiLevel = 2 } }
     defaultConfig { minSdk = 26; consumerProguardFiles("consumer-rules.pro") }
-    sourceSets.getByName("main").jniLibs.srcDir(generatedFrameJni)
+    sourceSets.getByName("main").jniLibs.srcDir(generatedFrameJni.get().asFile)
     // Native libraries are stripped by the reproducible Rust build; keep exact bytes.
     packaging.jniLibs.keepDebugSymbols += "**/libadb_frame_scan.so"
     buildFeatures { compose = true }
