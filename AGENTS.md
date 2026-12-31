@@ -54,9 +54,9 @@ This comment ends your claim. Stop with the branch building, or say in the note 
 - Show each page's title once. Add no Logs page: logs belong in McpAdbAndroidLogger.
 - In the apps, use free services only, with no paid or signed-in providers. Developer tools, such as GitHub or Cloudflare, may need a sign-in, and their keys stay out of the repository.
 
-## Rust and Android native components
+## Rust across the entire Android project
 
-- Prefer Rust as the primary option for new native, systems-level and performance-critical components where it fits (for example media and file parsing, audio processing, network protocols, streaming, bounded buffers and log processing). Prefer safe Rust over new C/C++ or Kotlin implementations of suitable native work.
+- Rust is permitted and preferred for any part of the project whenever it is technically suitable. This applies to all layers, including UI, APIs, application logic, background services, networking, storage, audio/media, platform integration, tooling, and native components. No layer or existing language is excluded from consideration. Prefer safe Rust where it can implement the required behavior effectively.
 - Prefer Rust even for existing Kotlin or C/C++ implementations, including app-owned APIs, interfaces and shared-library internals. Larger refactors or full rewrites are allowed when measured benefits justify them; there is no Kotlin-only restriction. Use Kotlin/Compose or thin platform bindings wherever Android framework, UI, lifecycle, permission, service or hardware interfaces require them or they are more efficient. If changing an API, migrate every affected consumer, preserve compatibility or provide a tested migration, and verify behavior, hardware acceleration, lifecycle, accessibility and permissions. Do not rewrite solely to change language.
 - Keep JNI/FFI interfaces small, batched and checked. Use safe Rust by default, document any necessary unsafe boundary, bound untrusted inputs and allocations, and ensure errors and panics never cross FFI. Preserve a correct fallback or fail safely if a native library is unavailable.
 - Pin the Rust toolchain, NDK and dependencies, commit Cargo.lock for reproducible app builds, preserve every existing Android ABI and 16 KB native-library alignment. Avoid unnecessary native dependencies.
