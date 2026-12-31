@@ -17,6 +17,7 @@ internal class ShellResponseReader(
     private val maxPreambleChars: Int = MAX_PREAMBLE_CHARS,
     private val maxResponseChars: Int = MAX_RESPONSE_CHARS,
     bufferSize: Int = BUFFER_CHARS,
+    private val useNativeScanner: Boolean = true,
 ) {
     companion object {
         const val MAX_PREAMBLE_CHARS = 1024 * 1024
@@ -35,6 +36,15 @@ internal class ShellResponseReader(
     private var limit = 0
     private var skipLf = false
     private var eof = false
+    // Optional stateless JNI line-break index, allocated only on a compatible ABI
+    // and for meaningful full-size chunks. Kotlin owns all framing semantics.
+    private var delimiters: ShortArray? = null
+    private var delimiterCount = -1
+    private var delimiterIndex = 0
+    private var nativeChunks = 0L
+
+    /** Internal test evidence only: the number of actual accepted native chunk scans. */
+    fun nativeScanCountForTesting(): Long = nativeChunks
 
     fun response(begin: String, end: String): String {
         require(begin.isNotEmpty() && end.isNotEmpty() && begin != end &&
@@ -63,12 +73,34 @@ internal class ShellResponseReader(
                 if (n > buffer.size) throw IOException("Invalid ADB stream read length")
                 position = 0
                 limit = n
+                delimiterIndex = 0
+                delimiterCount = -1
+                if (useNativeScanner && n >= 1024 && NativeDelimiterScan.available) {
+                    val indexes = delimiters ?: ShortArray(buffer.size).also { delimiters = it }
+                    delimiterCount = NativeDelimiterScan.scan(buffer, n, indexes)
+                    if (delimiterCount >= 0 && nativeChunks < Long.MAX_VALUE) nativeChunks++
+                }
                 return true
             }
         }
         // A Reader with a positive requested size is expected to block or return
         // data/EOF. Fail safely instead of spinning a worker on repeated zero reads.
         throw IOException("ADB stream made no read progress")
+    }
+
+    private fun advanceToDelimiter() {
+        val indexes = delimiters
+        if (delimiterCount >= 0 && indexes != null) {
+            // CRLF's skipped LF may have been indexed in this chunk.
+            while (delimiterIndex < delimiterCount && indexes[delimiterIndex].toInt() < position) delimiterIndex++
+            val next = if (delimiterIndex < delimiterCount) indexes[delimiterIndex].toInt() else limit
+            if (next in position..limit && (next == limit || buffer[next] == '\r' || buffer[next] == '\n')) {
+                position = next
+                return
+            }
+            delimiterCount = -1
+        }
+        while (position < limit && buffer[position] != '\r' && buffer[position] != '\n') position++
     }
 
     private fun readUntil(marker: String, output: StringBuilder?, maxChars: Int, phase: String) {
@@ -91,7 +123,7 @@ internal class ShellResponseReader(
             var terminated = false
             while (available()) {
                 val from = position
-                while (position < limit && buffer[position] != '\r' && buffer[position] != '\n') position++
+                advanceToDelimiter()
                 val count = position - from
                 if (count != 0) {
                     sawContent = true

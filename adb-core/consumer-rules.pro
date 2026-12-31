@@ -1,0 +1,1 @@
+-keepclasseswithmembers,includedescriptorclasses class dev.n2k02.adb.core.NativeDelimiterScan { native <methods>; }

@@ -5,3 +5,6 @@ dependencyResolutionManagement {
 }
 rootProject.name = "n2k02AdbCoreLibrary"
 include(":adb-core")
+
+// Closed test-only consumer; it is never included in the published library.
+if (providers.gradleProperty("withNativeSmoke").orNull == "true") include(":native-smoke")

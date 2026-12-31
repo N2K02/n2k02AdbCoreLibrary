@@ -1,0 +1,13 @@
+name: Publish validated experimental ADB core package
+on:
+  push:
+    branches: [experimental-rust-frame]
+permissions:
+  contents: read
+  packages: write
+jobs:
+  publish-experimental:
+    uses: ./.github/workflows/native-ci.yml
+    with:
+      publish_mode: experimental
+    secrets: inherit

@@ -1,0 +1,124 @@
+name: ADB core native validation and publication
+on:
+  workflow_call:
+    inputs:
+      publish_mode:
+        required: false
+        type: string
+        default: "none"
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify release lane and version
+        env:
+          MODE: ${{ inputs.publish_mode }}
+        run: |
+          set -euo pipefail
+          case "$MODE" in
+            none) VERSION="0.1.0-SNAPSHOT" ;;
+            stable)
+              test "$GITHUB_REF_NAME" = main
+              test "$GITHUB_EVENT_NAME" = push
+              VERSION="0.1.${GITHUB_RUN_NUMBER}"
+              ;;
+            experimental)
+              test "$GITHUB_REF_NAME" = experimental-rust-frame
+              test "$GITHUB_EVENT_NAME" = push
+              VERSION="0.1.0-exp-${GITHUB_SHA:0:12}"
+              ;;
+            *) exit 1 ;;
+          esac
+          echo "ADB_VERSION=$VERSION" >> "$GITHUB_ENV"
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '9.9.4'
+      - name: Install Android SDK 37 and pinned NDK
+        run: |
+          SDKMANAGER="${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager"
+          "$SDKMANAGER" "platforms;android-37.0" "build-tools;37.0.0" "ndk;28.2.13676358"
+      - name: Install pinned Rust toolchain and four Android targets
+        run: |
+          rustup toolchain install 1.85.1 --profile minimal
+          rustup target add --toolchain 1.85.1 aarch64-linux-android armv7-linux-androideabi i686-linux-android x86_64-linux-android
+      - name: Build and test host JNI, link four Android ABIs
+        run: bash scripts/build-native.sh
+      - name: Unit tests (required native), lint, release AAR and minified fixture
+        run: |
+          gradle :adb-core:testDebugUnitTest :adb-core:lintDebug :adb-core:assembleRelease :native-smoke:assembleRelease \
+            -PwithNativeSmoke=true -PadbCoreVersion="$ADB_VERSION" -PadbNativeHostLib="$PWD/native/target/release" --stacktrace
+      - name: Verify AAR and signed minified fixture, ABI bytes and 16KiB alignment
+        run: |
+          set -euo pipefail
+          aar=adb-core/build/outputs/aar/adb-core-release.aar
+          apk=native-smoke/build/outputs/apk/release/native-smoke-release.apk
+          python3 scripts/verify-aar.py "$aar" adb-core/build/generated/adb-frame-jni "$apk"
+          "${ANDROID_HOME}/build-tools/37.0.0/zipalign" -c -P 16 -v 4 "$apk"
+          "${ANDROID_HOME}/build-tools/37.0.0/apksigner" verify --verbose "$apk"
+          sha256sum "$aar" > adb-frame-aar.sha256
+      - name: Enable KVM for emulator
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Run real minified JNI consumer in disposable emulator
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 35
+          arch: x86_64
+          target: google_apis
+          disable-animations: true
+          script: bash scripts/native-smoke.sh
+      - name: Publish exact validated immutable package (approved lane only)
+        if: inputs.publish_mode != 'none'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_ACTOR: ${{ github.actor }}
+        run: |
+          set -euo pipefail
+          aar=adb-core/build/outputs/aar/adb-core-release.aar
+          sha256sum -c adb-frame-aar.sha256
+          url="https://maven.pkg.github.com/N2K02/n2k02AdbCoreLibrary/dev/n2k02/adb-core/$ADB_VERSION/adb-core-$ADB_VERSION.aar"
+          downloaded=$(mktemp)
+          trap 'rm -f "$downloaded"' EXIT
+          status=$(curl --silent --show-error --location --max-time 30 --user "$GITHUB_ACTOR:$GITHUB_TOKEN" --output "$downloaded" --write-out '%{http_code}' "$url")
+          case "$status" in
+            200) cmp "$aar" "$downloaded" ;; # never replace an existing coordinate
+            404)
+              gradle :adb-core:publishReleasePublicationToGitHubPackagesRepository \
+                -PwithNativeSmoke=true -PadbCoreVersion="$ADB_VERSION" --stacktrace
+              sha256sum -c adb-frame-aar.sha256
+              confirmed=false
+              for attempt in $(seq 1 6); do
+                status=$(curl --silent --show-error --location --max-time 30 --user "$GITHUB_ACTOR:$GITHUB_TOKEN" --output "$downloaded" --write-out '%{http_code}' "$url")
+                if [ "$status" = 200 ]; then cmp "$aar" "$downloaded"; confirmed=true; break; fi
+                test "$status" = 404
+                sleep 5
+              done
+              test "$confirmed" = true
+              ;;
+            *) echo "Package check unavailable: HTTP $status" >&2; exit 1 ;;
+          esac
+          echo "Verified published dev.n2k02:adb-core:$ADB_VERSION with $(sha256sum "$aar" | cut -d ' ' -f1)" >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload rendered UI evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: adb-core-rendered-ui
+          path: adb-core/build/reports/ui-screenshots/
+          if-no-files-found: error
+      - name: Upload exact validated AAR and native smoke evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: adb-core-native-evidence
+          path: |
+            adb-core/build/outputs/aar/adb-core-release.aar
+            adb-frame-aar.sha256
+            native-smoke/build/arne-native-smoke.log
+          if-no-files-found: warn

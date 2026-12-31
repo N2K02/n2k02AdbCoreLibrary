@@ -1,0 +1,91 @@
+package dev.n2k02.adb.core
+
+import org.junit.Assert.*
+import org.junit.Assume.assumeTrue
+import org.junit.Test
+import java.io.IOException
+import java.io.StringReader
+import kotlin.random.Random
+
+class NativeDelimiterScanTest {
+    private val begin = "__adbcore_native-BEGIN"
+    private val end = "__adbcore_native-END"
+
+    private fun requireNative() {
+        if (System.getProperty("adb.frame.native.required") == "true") {
+            assertTrue("CI must execute the native scanner, not fallback only", NativeDelimiterScan.available)
+        } else assumeTrue(NativeDelimiterScan.available)
+    }
+
+    @Test fun nativeOffsetsMatchAllUtf16ValuesAndMalformedLengths() {
+        requireNative()
+        for (base in 0..65535 step 8192) {
+            val data = CharArray(8192) { (base + it).toChar() }
+            val offsets = ShortArray(data.size)
+            val count = NativeDelimiterScan.scan(data, data.size, offsets)
+            assertEquals(data.indices.filter { data[it] == '\r' || data[it] == '\n' },
+                offsets.take(count).map { it.toInt() })
+        }
+        val random = Random(55)
+        repeat(250) {
+            val n = random.nextInt(1, 8193)
+            val data = CharArray(n) {
+                if (it % 7 == 0) '\r' else if (it % 11 == 0) '\n'
+                else random.nextInt(65536).toChar()
+            }
+            val offsets = ShortArray(n)
+            val count = NativeDelimiterScan.scan(data, n, offsets)
+            assertEquals(data.indices.filter { data[it] == '\r' || data[it] == '\n' },
+                offsets.take(count).map { it.toInt() })
+        }
+        assertEquals(-1, NativeDelimiterScan.scan(CharArray(1), 2, ShortArray(2)))
+        assertEquals(-1, NativeDelimiterScan.scan(CharArray(2), 2, ShortArray(1)))
+        assertEquals(-1, NativeDelimiterScan.scan(CharArray(8193), 8193, ShortArray(8193)))
+        assertEquals(-1, NativeDelimiterScan.scan(CharArray(1), -1, ShortArray(1)))
+    }
+
+    @Test fun nativeReaderMatchesKotlinFallbackOnLargeUnicodeFramesAndReadAhead() {
+        requireNative()
+        val random = Random(9081)
+        repeat(60) {
+            val body = buildString {
+                repeat(random.nextInt(10_000, 24_000)) { i ->
+                    append(if (i % 33 == 0) '\r' else if (i % 221 == 0) '\n' else random.nextInt(65536).toChar())
+                }
+            }
+            val data = "echo\r\n$begin \t\u00a0\r\n$body\n$end\u2003\t\r\n$begin\nnext\n$end"
+            val native = ShellResponseReader(StringReader(data), bufferSize = random.nextInt(1024, 8193))
+            val fallback = ShellResponseReader(StringReader(data), useNativeScanner = false)
+            assertEquals(fallback.response(begin, end), native.response(begin, end))
+            assertEquals("next", native.response(begin, end))
+            assertEquals("next", fallback.response(begin, end))
+            assertTrue("Large frame must actually invoke JNI", native.nativeScanCountForTesting() > 0)
+            assertEquals(0L, fallback.nativeScanCountForTesting())
+        }
+    }
+
+    @Test fun nativeBoundAndFallbackBothFailClosedWithoutPartialOutput() {
+        requireNative()
+        val large = "$begin\n" + "x".repeat(10_000) + "\n$end"
+        for (native in listOf(true, false)) {
+            val e = runCatching {
+                ShellResponseReader(StringReader(large), maxResponseChars = 4096, useNativeScanner = native)
+                    .response(begin, end)
+            }.exceptionOrNull()
+            assertTrue(e is AdbShellFrameLimitException)
+            val missing = runCatching {
+                ShellResponseReader(StringReader("$begin\n" + "y".repeat(15_000)), useNativeScanner = native)
+                    .response(begin, end)
+            }.exceptionOrNull()
+            assertTrue(missing is IOException)
+        }
+    }
+
+    @Test fun kotlinFallbackExplicitlyPreservesCrLfMarkersLimitsAndReadAhead() {
+        val data = "echo\r\n$begin \t\u00a0\r\none\r\n café 😀  \r\n$end\t\r\n$begin\nnext\n$end"
+        val reader = ShellResponseReader(StringReader(data), bufferSize = 2, useNativeScanner = false)
+        assertEquals("one\n café 😀", reader.response(begin, end))
+        assertEquals("next", reader.response(begin, end))
+        assertEquals(0L, reader.nativeScanCountForTesting())
+    }
+}
