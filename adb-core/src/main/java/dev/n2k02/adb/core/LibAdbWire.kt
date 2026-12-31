@@ -14,7 +14,6 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import java.io.IOException
 import java.security.KeyFactory
 import java.security.PrivateKey
 import java.security.cert.Certificate
@@ -91,8 +90,9 @@ class LibAdbWire(
             if (!useTls) require(port == TCP_PORT)
             val existing = manager
             if (existing != null && currentPort == port && runCatching { existing.isConnected }.getOrDefault(false)) {
-                lastConnected = true
-                return@withLock true
+                return@withLock synchronized(this@LibAdbWire) {
+                    if (manager !== existing) false else { lastConnected = true; true }
+                }
             }
             if (existing != null) retire(existing)
             val fresh = newManager()
@@ -100,7 +100,15 @@ class LibAdbWire(
             try {
                 val ok = fresh.connect(HOST, port)
                 val healthy = ok || fresh.isConnected
-                lastConnected = healthy
+                val acceptedOwner = synchronized(this@LibAdbWire) {
+                    if (manager !== fresh) false else { lastConnected = healthy; true }
+                }
+                if (!acceptedOwner) {
+                    // A retired connection may have finished opening after its
+                    // disconnect request. Do not resurrect it or its ready badge.
+                    detached.launch { runCatching { fresh.disconnect() } }
+                    return@withLock false
+                }
                 if (!healthy) retire(fresh)
                 healthy
             } catch (failure: Exception) {
@@ -141,6 +149,11 @@ class LibAdbWire(
             synchronized(this@LibAdbWire) { manager = fresh; currentPort = null }
             try {
                 val paired = fresh.pair(HOST, port, code)
+                val acceptedOwner = synchronized(this@LibAdbWire) { manager === fresh }
+                if (!acceptedOwner) {
+                    detached.launch { runCatching { fresh.disconnect() } }
+                    return@withLock false
+                }
                 if (!paired) retire(fresh)
                 paired
             } catch (failure: Exception) {
@@ -179,11 +192,19 @@ class LibAdbWire(
             // Opening a native stream can block as well: start the independent
             // deadline before opening it, and never run blocking I/O in the caller.
             val work = detached.async {
-                val session = shell ?: ShellSession(current.openStream(SHELL_SERVICE)).also { shell = it }
+                val session = openOwnedShell(this@LibAdbWire, current, { manager }, { shell },
+                    { shell = it }, {
+                        val stream = current.openStream(SHELL_SERVICE)
+                        try { ShellSession(stream) }
+                        catch (failure: Exception) {
+                            runCatching { stream.close() }
+                            throw failure
+                        }
+                    }, { it.close() })
                 session.run(command)
             }
             try {
-                // A cancelled caller must not wait for a native readLine(). Retire the stream instead.
+                // A cancelled caller must not wait for a blocked stream read. Retire the stream instead.
                 kotlinx.coroutines.withTimeout(timeoutMs + 1_000) { work.await() }
             } catch (cancelled: CancellationException) {
                 retire(current)
@@ -193,6 +214,9 @@ class LibAdbWire(
                 throw failure
             } finally {
                 watchdog.cancel()
+                // The operation belongs to a detached scope to permit prompt
+                // cancellation. It must not stay a live job after its owner exits.
+                work.cancel()
             }
         }
     }
@@ -222,8 +246,11 @@ class LibAdbWire(
         val current = manager
         if (current != null) retire(current)
         else {
-            shell?.close(); shell = null
-            lastConnected = false
+            val dangling = synchronized(this) {
+                // Never close a new manager's shell from a stale empty snapshot.
+                if (manager != null) null else shell.also { shell = null; lastConnected = false }
+            }
+            runCatching { dangling?.close() }
         }
     }
 
@@ -233,40 +260,38 @@ class LibAdbWire(
         @Volatile private var closing = false
         private val marker = "__adbcore_" + UUID.randomUUID().toString().replace("-", "").take(12)
         private val output = stream.openOutputStream()
-        private val input = stream.openInputStream().bufferedReader()
+        private val input = stream.openInputStream().reader(Charsets.UTF_8)
+        private val responseReader = ShellResponseReader(input)
+        private var prepared = false
 
-        init {
+        // Prepare only an accepted, current session, never a late discarded
+        // candidate. A close during the bounded echo drain stops it immediately.
+        private fun prepare() {
+            if (prepared) return
             // The daemon sometimes opens a PTY despite exec:sh; drain echo before first command.
             runCatching {
                 output.write("stty -echo 2>/dev/null; PS1=''\n".toByteArray(Charsets.UTF_8))
                 output.flush()
-                val deadline = System.currentTimeMillis() + 400
-                while (System.currentTimeMillis() < deadline) {
+                val deadline = System.nanoTime() + 400_000_000L
+                while (!closing && System.nanoTime() < deadline) {
                     if (input.ready()) input.read() else Thread.sleep(20)
                 }
             }
+            prepared = true
         }
 
         fun run(command: String): String {
             check(!closing) { "Shell closing" }
             active = true
             try {
+                prepare()
+                check(!closing) { "Shell closing" }
                 val start = "$marker-BEGIN"
                 val end = "$marker-END"
                 val oneLine = command.replace('\n', ';')
                 output.write("echo $start; ( $oneLine ) ; echo $end\n".toByteArray(Charsets.UTF_8))
                 output.flush()
-                while (true) {
-                    val line = input.readLine() ?: throw IOException("ADB stream closed before begin marker")
-                    if (line.trimEnd() == start) break
-                }
-                val result = StringBuilder()
-                while (true) {
-                    val line = input.readLine() ?: throw IOException("ADB stream closed before end marker")
-                    if (line.trimEnd() == end) break
-                    result.appendLine(line)
-                }
-                return result.toString().trimEnd()
+                return responseReader.response(start, end)
             } finally {
                 active = false
                 if (closing) runCatching { input.close() }

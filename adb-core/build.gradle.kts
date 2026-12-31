@@ -1,4 +1,5 @@
 import org.gradle.api.publish.maven.MavenPublication
+import org.gradle.api.tasks.testing.Test
 plugins {
     id("com.android.library")
     id("org.jetbrains.kotlin.plugin.compose")
@@ -81,3 +82,7 @@ val verifyComposeMaterial3RuntimeAbi = tasks.register("verifyComposeMaterial3Run
 tasks.matching { it.name == "preBuild" || it.name == "check" }.configureEach {
     dependsOn(verifyComposeMaterial3RuntimeAbi)
 }
+
+// Synthetic, same-input parser benchmark evidence belongs in CI logs. Timings
+// are observations, not scheduler-sensitive pass/fail performance thresholds.
+tasks.withType<Test>().configureEach { testLogging { showStandardStreams = true } }

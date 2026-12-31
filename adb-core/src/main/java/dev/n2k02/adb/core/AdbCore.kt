@@ -39,7 +39,7 @@ class AdbCore(
     val state: StateFlow<AdbState> = _state.asStateFlow()
     private var owners = 0
     private var serviceOwners = 0
-    private var stopped = false
+    @Volatile private var stopped = false
     private var watchdog: Job? = null
     private var retryJob: Job? = null
     private var pairingSession: Job? = null
@@ -145,6 +145,17 @@ class AdbCore(
         Result.failure(failure)
     }
 
+    private fun recoveryStopped(): Boolean = stopped || preferences.manuallyStopped()
+
+    /** Stop/Idle interrupt the wire before waiting for the core lock. A command
+     * or connection that returned from blocking I/O afterward cannot make a
+     * stopped core verified or start another recovery attempt. */
+    private suspend fun stopInterruptedRecovery(): Boolean {
+        if (!recoveryStopped()) return false
+        guarded { wire.close() }
+        return true
+    }
+
     /** Called from the host boot receiver, never silently overriding deliberate Stop. */
     suspend fun startAfterBoot(): Boolean {
         if (stopped || preferences.manuallyStopped() ||
@@ -165,14 +176,17 @@ class AdbCore(
                 return@withLock if (promote) promoteTlsToTcp() else true
             }
         }
+        if (recoveryStopped()) return@withLock false
         _state.value = _state.value.copy(phase = AdbPhase.CONNECTING, verifiedUid = null,
             transport = AdbTransportMode.NONE, message = "Checking authorized local ADB…")
         if (AdbVerification.mayConnectTcp(preferences.enabled(AdbOption.TCP_5555),
                 preferences.manuallyStopped()) && listenerAvailable() &&
             guarded { wire.connectTcp() }.getOrDefault(false) &&
             verifyCurrent(AdbTransportMode.LOCAL_TCP_5555)) return@withLock true
+        if (recoveryStopped()) return@withLock false
         val tlsPort = preferences.lastTlsPort()
         if (tlsPort != null && attachTls(tlsPort)) return@withLock true
+        if (recoveryStopped()) return@withLock false
         _state.value = _state.value.copy(phase = AdbPhase.NEEDS_SETUP,
             verifiedUid = null, message = "Pair or enable Wireless debugging on this phone")
         startDiscovery()
@@ -184,6 +198,7 @@ class AdbCore(
         preferences.setManuallyStopped(false)
         _state.value = _state.value.copy(phase = AdbPhase.PAIRING, message = "Pairing with this phone…")
         val paired = guarded { wire.pair(port, code) }.getOrDefault(false)
+        if (stopInterruptedRecovery()) return@withLock false
         _state.value = _state.value.copy(phase = if (paired) AdbPhase.SEARCHING else AdbPhase.NEEDS_SETUP,
             message = if (paired) "Paired. Looking for the Wireless debugging connection port…"
                 else "Pairing failed; check the six-digit code")
@@ -206,9 +221,11 @@ class AdbCore(
     }
 
     private suspend fun attachTls(port: Int): Boolean {
+        if (recoveryStopped()) return false
         _state.value = _state.value.copy(phase = AdbPhase.CONNECTING,
             message = "Connecting to authorized Wireless debugging…", verifiedUid = null)
         val connected = guarded { wire.connectTls(port) }.getOrDefault(false)
+        if (stopInterruptedRecovery()) return false
         val promote = preferences.enabled(AdbOption.TCP_5555)
         if (!connected || !verifyCurrent(AdbTransportMode.WIRELESS_TLS,
                 notifyHost = !promote)) return false
@@ -224,6 +241,7 @@ class AdbCore(
      * Never restart a TCP listener already used by another ADB client.
      */
     private suspend fun promoteTlsToTcp(): Boolean {
+        if (recoveryStopped()) return false
         _state.value = _state.value.copy(phase = AdbPhase.CONNECTING,
             message = "Checking authorized TCP/5555…", verifiedUid = null)
 
@@ -235,6 +253,7 @@ class AdbCore(
 
             // Our key is not accepted at that listener. Reattach this app's
             // already-authorized TLS identity, rather than disrupting VRec/SEQ.
+            if (stopInterruptedRecovery()) return false
             val savedTlsPort = preferences.lastTlsPort()
             if (savedTlsPort != null &&
                 guarded { wire.connectTls(savedTlsPort) }.getOrDefault(false) &&
@@ -249,12 +268,16 @@ class AdbCore(
             return false
         }
 
+        if (recoveryStopped()) return false
         val acknowledged = guarded { wire.switchToTcp() }.getOrDefault(false)
+        if (stopInterruptedRecovery()) return false
         // The old socket may be lost during adbd restart: an error here is
         // uncertain, not proof the switch failed. Bound the listener probe to
         // 15 seconds and re-verify shell identity on the new connection.
         repeat(20) { attempt ->
+            if (recoveryStopped()) return false
             delay(750L)
+            if (recoveryStopped()) return false
             if ((attempt == 0 && acknowledged) || listenerAvailable()) {
                 if (guarded { wire.connectTcp() }.getOrDefault(false) &&
                     verifyCurrent(AdbTransportMode.LOCAL_TCP_5555)) return true
@@ -268,7 +291,9 @@ class AdbCore(
 
     /** Only UID 2000 is accepted; cached UI badges are never proof of privilege. */
     private suspend fun verifyCurrent(mode: AdbTransportMode, notifyHost: Boolean = true): Boolean {
+        if (stopInterruptedRecovery()) return false
         val uid = guarded { AdbVerification.verifiedUid(wire.run("id -u", 3_000)) }.getOrNull()
+        if (stopInterruptedRecovery()) return false
         if (uid != 2000) {
             guarded { wire.close() }
             _state.value = _state.value.copy(phase = AdbPhase.NEEDS_SETUP,
@@ -330,6 +355,9 @@ class AdbCore(
                 message = "Privileged command blocked: shell UID 2000 unavailable")
             throw SecurityException("ADB shell UID 2000 not verified")
         }
+        // UID proof may finish after the user pressed Stop. Never enqueue the
+        // privileged command solely from a late successful proof.
+        check(!recoveryStopped()) { "ADB stopped by user" }
         wire.run(command, timeoutMs)
     }
 
@@ -364,6 +392,9 @@ class AdbCore(
         wire.close()
         lock.withLock {
             if (!stopped && !preferences.manuallyStopped()) {
+                // A connection that was still opening can return after the
+                // first interruption. Close once more under the core lock.
+                wire.close()
                 _state.value = AdbState(
                     phase = AdbPhase.IDLE,
                     message = "ADB disconnected; saved authorization retained"
@@ -385,6 +416,7 @@ class AdbCore(
         // Interrupt a blocking native read BEFORE waiting for the connection lock.
         wire.close()
         lock.withLock {
+            wire.close() // Idempotent: also retire a connection that returned late.
             _state.value = AdbState(phase = AdbPhase.STOPPED, message = "Stopped by user")
         }
     }
@@ -397,10 +429,9 @@ class AdbCore(
 
     /** A health probe uses the same mutex as verified shell execution. */
     internal suspend fun probeVerifiedShell(): Boolean = lock.withLock {
-        runCatching {
-            !stopped && !preferences.manuallyStopped() &&
-                wire.connected && wire.mode != AdbTransportMode.NONE &&
-                AdbVerification.verifiedUid(wire.run("id -u", 3_000)) == 2000
+        guarded {
+            !recoveryStopped() && wire.connected && wire.mode != AdbTransportMode.NONE &&
+                AdbVerification.verifiedUid(wire.run("id -u", 3_000)) == 2000 && !recoveryStopped()
         }.getOrDefault(false)
     }
 
@@ -417,7 +448,7 @@ class AdbCore(
                 // transport switches. Probing the wire outside the core lock
                 // can consume a command response or race with a disconnect.
                 val healthy = probeVerifiedShell()
-                if (!healthy && !stopped && !preferences.manuallyStopped()) retry(auto = true)
+                if (!healthy && isActive && !recoveryStopped()) retry(auto = true)
             }
         }
     }
