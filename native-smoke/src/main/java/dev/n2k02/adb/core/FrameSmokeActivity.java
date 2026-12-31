@@ -22,12 +22,15 @@ public final class FrameSmokeActivity extends Activity {
             ShellResponseReader nativeReader = new ShellResponseReader(new StringReader(frame), 1048576, 8388608, 8192, true);
             ShellResponseReader fallback = new ShellResponseReader(new StringReader(frame), 1048576, 8388608, 8192, false);
             String expected = new String(data) + "\n café 😀";
-            if (!expected.equals(nativeReader.response(begin, end)) ||
-                    !expected.equals(fallback.response(begin, end)) ||
-                    !"next".equals(nativeReader.response(begin, end)) ||
-                    !"next".equals(fallback.response(begin, end)) ||
-                    nativeReader.nativeScanCountForTesting() < 1 || fallback.nativeScanCountForTesting() != 0) {
-                throw new AssertionError("native/fallback framing parity or live JNI count");
+            String nativeBody = nativeReader.response(begin, end);
+            String fallbackBody = fallback.response(begin, end);
+            if (!expected.equals(fallbackBody)) throw new AssertionError("fallback framing length=" + fallbackBody.length());
+            if (!expected.equals(nativeBody)) throw new AssertionError("native framing length=" + nativeBody.length());
+            if (!"next".equals(nativeReader.response(begin, end))) throw new AssertionError("native read-ahead");
+            if (!"next".equals(fallback.response(begin, end))) throw new AssertionError("fallback read-ahead");
+            if (nativeReader.nativeScanCountForTesting() < 1 || fallback.nativeScanCountForTesting() != 0) {
+                throw new AssertionError("live JNI count=" + nativeReader.nativeScanCountForTesting() +
+                        ", fallback count=" + fallback.nativeScanCountForTesting());
             }
             try {
                 ShellResponseReader limited = new ShellResponseReader(new StringReader(frame), 1048576, 4096, 8192, true);

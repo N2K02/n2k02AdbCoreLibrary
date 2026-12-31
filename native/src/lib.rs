@@ -89,6 +89,7 @@ pub unsafe extern "system" fn Java_dev_n2k02_adb_core_NativeDelimiterScan_native
 // All operations are bounded and checked. Never unwind across JNI; if an
 // invariant is unexpectedly broken, fail closed instead of returning bad offsets.
 #[cfg(not(test))]
+#[link(name = "c")]
 extern "C" { fn abort() -> !; }
 #[cfg(not(test))]
 #[panic_handler]
