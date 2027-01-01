@@ -23,6 +23,12 @@ for pair in aarch64-linux-android:arm64-v8a armv7-linux-androideabi:armeabi-v7a 
   cp "$source" "$out/libadb_frame_scan.so"
   "$bin/llvm-readelf" -lW "$source" | awk '$1=="LOAD" {n++; if($NF!="0x4000") bad=1} END {exit(n==0 || bad)}'
   "$bin/llvm-readelf" -h "$source" | grep 'Machine:'
+  "$bin/llvm-nm" -D "$source" | grep 'Java_dev_n2k02_adb_core_NativeDelimiterScan_nativeTelemetry
+  # no_std still calls libc (abort, memory and CRT helpers); record DT_NEEDED.
+  "$bin/llvm-readelf" -dW "$source" | grep -F 'Shared library: [libc.so]'
+  stat -c "%n %s bytes" "$source"
+done
+
   # no_std still calls libc (abort, memory and CRT helpers); record DT_NEEDED.
   "$bin/llvm-readelf" -dW "$source" | grep -F 'Shared library: [libc.so]'
   stat -c "%n %s bytes" "$source"

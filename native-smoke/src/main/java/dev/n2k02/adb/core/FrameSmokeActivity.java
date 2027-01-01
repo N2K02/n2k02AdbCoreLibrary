@@ -39,6 +39,12 @@ public final class FrameSmokeActivity extends Activity {
             } catch (Throwable expectedLimit) {
                 if (!(expectedLimit instanceof AdbShellFrameLimitException)) throw expectedLimit;
             }
+            long[] metrics = new long[20];
+            if (!NativeDelimiterScan.summarizeTelemetry(new long[]{1,10,1,1,20,0,3,99,1}, metrics)
+                    || metrics[4] != 2 || metrics[5] != 1 || metrics[6] != 10 || metrics[7] != 20
+                    || metrics[12] != 1 || metrics[14] != 99 || metrics[15] != 99) {
+                throw new AssertionError("live native telemetry parity");
+            }
             TextView status = new TextView(this);
             status.setText("Native ADB parser: passed");
             setContentView(status);
