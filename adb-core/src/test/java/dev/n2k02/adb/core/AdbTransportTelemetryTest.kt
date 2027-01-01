@@ -4,39 +4,6 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class AdbTransportTelemetryTest {
-    @Test fun nativeBatchMatchesManagedAcrossStagesAndEviction() {
-        val required = System.getProperty("adb.frame.native.required") == "true"
-        val rng = kotlin.random.Random(736)
-        for (capacity in listOf(1, 2, 60, 600)) {
-            val telemetry = AdbTransportTelemetry(capacity)
-            repeat(1500) { i ->
-                val stage = AdbTransportTelemetry.Stage.entries[rng.nextInt(5)]
-                val elapsed = when (i % 11) {
-                    0 -> Long.MAX_VALUE
-                    1 -> Long.MIN_VALUE
-                    else -> rng.nextLong(0, 5000)
-                }
-                telemetry.record(stage, elapsed, rng.nextBoolean())
-                val expected = telemetry.managedSummaries()
-                val actual = telemetry.nativeSummaries()
-                if (required) assertNotNull(actual)
-                if (actual != null) assertEquals(expected, actual)
-                assertEquals(expected, telemetry.summaries())
-                if (i % 211 == 0) telemetry.clear()
-            }
-        }
-        val out = LongArray(20) { 7 }
-        for (bad in listOf(longArrayOf(5, 0, 1), longArrayOf(0, -1, 1),
-            longArrayOf(0, 0, 2), longArrayOf(0), LongArray(1803))) {
-            assertFalse(NativeDelimiterScan.summarizeTelemetry(bad, out))
-            assertArrayEquals(LongArray(20) { 7 }, out)
-        }
-        if (required) {
-            assertTrue(NativeDelimiterScan.summarizeTelemetry(LongArray(0), out))
-            assertArrayEquals(LongArray(20), out)
-        }
-    }
-
     @Test fun boundedAndMonotonic() {
         val telemetry = AdbTransportTelemetry(2)
         telemetry.record(AdbTransportTelemetry.Stage.CONNECT_TLS, 11, true)

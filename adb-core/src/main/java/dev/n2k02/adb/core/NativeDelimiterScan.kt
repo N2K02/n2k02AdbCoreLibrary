@@ -13,16 +13,6 @@ internal object NativeDelimiterScan {
 
     val available: Boolean get() = enabled
 
-    @JvmStatic private external fun nativeTelemetry(input: LongArray, output: LongArray): Boolean
-
-    /** No commands, identifiers or shell output cross this numerical JNI boundary. */
-    @JvmStatic fun summarizeTelemetry(input: LongArray, output: LongArray): Boolean {
-        if (!enabled || input.size > 1800 || input.size % 3 != 0 || output.size != 20) return false
-        return try {
-            nativeTelemetry(input, output)
-        } catch (_: LinkageError) { false } catch (_: SecurityException) { false }
-    }
-
     @JvmStatic private external fun nativeScan(input: CharArray, count: Int, offsets: ShortArray): Int
 
     @JvmStatic private external fun nativeScanMarked(input: CharArray, count: Int, offsets: ShortArray, marker: CharArray): Int
@@ -33,7 +23,13 @@ internal object NativeDelimiterScan {
         if (!enabled || marker.size !in 1..256 || count !in 1..8192 || count > input.size || count > offsets.size) return -1
         return try {
             nativeScanMarked(input, count, offsets, marker).takeIf { it in 0..count } ?: -1
-        } catch (_: LinkageError) { -1 } catch (_: SecurityException) { -1 }
+        } catch (_: LinkageError) {
+            enabled = false
+            -1
+        } catch (_: SecurityException) {
+            enabled = false
+            -1
+        }
     }
 
     fun scan(input: CharArray, count: Int, offsets: ShortArray): Int {

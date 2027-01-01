@@ -4,10 +4,18 @@ on:
     branches: [experimental-rust-frame]
 permissions:
   contents: read
-  packages: write
 jobs:
-  publish-experimental:
+  validate:
+    permissions:
+      contents: read
     uses: ./.github/workflows/native-ci.yml
     with:
       publish_mode: experimental
-    secrets: inherit
+  publish:
+    needs: validate
+    permissions:
+      actions: read
+      packages: write
+    uses: ./.github/workflows/publish-tested.yml
+    with:
+      publish_mode: experimental

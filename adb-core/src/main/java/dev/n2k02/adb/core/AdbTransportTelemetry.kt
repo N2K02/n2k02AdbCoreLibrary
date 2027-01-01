@@ -24,36 +24,6 @@ class AdbTransportTelemetry(private val capacity: Int = 60) {
     @Synchronized fun recent(): List<Sample> = samples.toList()
 
     @Synchronized fun summaries(): List<Summary> =
-        nativeSummaries() ?: managedSummaries()
-
-    @Synchronized internal fun nativeSummaries(): List<Summary>? {
-        if (!NativeDelimiterScan.available) return null
-        val input = LongArray(samples.size * 3)
-        var offset = 0
-        for (sample in samples) {
-            input[offset++] = sample.stage.ordinal.toLong()
-            input[offset++] = sample.elapsedMs
-            input[offset++] = if (sample.success) 1 else 0
-        }
-        val out = LongArray(20)
-        if (!NativeDelimiterScan.summarizeTelemetry(input, out)) return null
-        val result = ArrayList<Summary>(5)
-        var total = 0
-        for (stage in Stage.entries) {
-            val at = stage.ordinal * 4
-            val n = out[at]
-            val failures = out[at + 1]
-            val p50 = out[at + 2]
-            val p95 = out[at + 3]
-            if (n !in 0L..samples.size.toLong() || failures !in 0L..n ||
-                p50 < 0 || p95 < p50 || n == 0L && (p50 != 0L || p95 != 0L)) return null
-            total += n.toInt()
-            if (n > 0) result += Summary(stage, n.toInt(), failures.toInt(), p50, p95)
-        }
-        return result.takeIf { total == samples.size }
-    }
-
-    @Synchronized internal fun managedSummaries(): List<Summary> =
         Stage.entries.mapNotNull { stage ->
             val selected = samples.filter { it.stage == stage }
             if (selected.isEmpty()) return@mapNotNull null
