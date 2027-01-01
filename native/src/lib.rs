@@ -17,9 +17,10 @@ fn maybe_delimiter(word: u64, needle: u64) -> bool {
     (v.wrapping_sub(ONES) & !v & HIGHS) != 0
 }
 
-fn delimiters(input: &[u16], out: &mut [i16]) -> Option<usize> {
-    if input.len() > MAX_CHARS || out.len() < input.len() { return None; }
-    let mut count = 0;
+// Visit exact delimiters in ascending order. The same SWAR kernel feeds
+// plain offsets and marked offsets without a second walk of the output.
+#[inline]
+fn visit_delimiters(input: &[u16], mut emit: impl FnMut(usize)) {
     let chunks = input.chunks_exact(4);
     let tail = chunks.remainder();
     let body = input.len() - tail.len();
@@ -27,22 +28,40 @@ fn delimiters(input: &[u16], out: &mut [i16]) -> Option<usize> {
         let word = u64::from(chunk[0]) | (u64::from(chunk[1]) << 16) |
             (u64::from(chunk[2]) << 32) | (u64::from(chunk[3]) << 48);
         if maybe_delimiter(word, CR) || maybe_delimiter(word, LF) {
-            // SWAR can have an adjacent-lane false positive, never false negative.
-            // Exact comparisons keep output identical for arbitrary unpaired surrogates.
+            // SWAR can produce adjacent-lane false positives; exact code-unit
+            // comparisons preserve arbitrary UTF-16 and delimiter ordering.
             for (j, &c) in chunk.iter().enumerate() {
-                if c == 13 || c == 10 {
-                    out[count] = (i * 4 + j) as i16;
-                    count += 1;
-                }
+                if c == 13 || c == 10 { emit(i * 4 + j); }
             }
         }
     }
     for (i, &c) in tail.iter().enumerate() {
-        if c == 13 || c == 10 { out[count] = (body + i) as i16; count += 1; }
+        if c == 13 || c == 10 { emit(body + i); }
     }
+}
+
+fn delimiters(input: &[u16], out: &mut [i16]) -> Option<usize> {
+    if input.len() > MAX_CHARS || out.len() < input.len() { return None; }
+    let mut count = 0;
+    visit_delimiters(input, |end| {
+        out[count] = end as i16;
+        count += 1;
+    });
     Some(count)
 }
 
+fn delimiters_marked(input: &[u16], out: &mut [i16], marker: &[u16]) -> Option<usize> {
+    if input.len() > MAX_CHARS || out.len() < input.len() ||
+        marker.is_empty() || marker.len() > MAX_MARKER { return None; }
+    let mut count = 0;
+    let mut start = 0;
+    visit_delimiters(input, |end| {
+        out[count] = end as i16 | classify(&input[start..end], marker);
+        count += 1;
+        start = end + 1;
+    });
+    Some(count)
+}
 
 // Complete lines can be classified within the existing chunk scan. Partial
 // lines and non-ASCII trailing whitespace are handled by the JVM's exact
@@ -56,6 +75,7 @@ fn classify(line: &[u16], marker: &[u16]) -> i16 {
     MATCH
 }
 
+#[cfg(test)]
 fn mark_lines(input: &[u16], offsets: &mut [i16], marker: &[u16]) {
     let mut start = 0;
     for offset in offsets {
@@ -126,8 +146,12 @@ unsafe fn scan_impl(env: *mut JNIEnv, input: jcharArray, n: jint, offsets: jshor
     // chars.as_mut_ptr points to writable initialized storage for n code units.
     unsafe { read(env, input, 0, n, chars.as_mut_ptr()) };
     if unsafe { exception(env) } { return -1; }
-    let Some(count) = delimiters(&chars[..len], &mut out[..len]) else { return -1 };
-    if marker_len != 0 { mark_lines(&chars[..len], &mut out[..count], &marker_chars[..marker_len]); }
+    let result = if marker_len == 0 {
+        delimiters(&chars[..len], &mut out[..len])
+    } else {
+        delimiters_marked(&chars[..len], &mut out[..len], &marker_chars[..marker_len])
+    };
+    let Some(count) = result else { return -1 };
     // SAFETY: scanner count <= validated len; out is live until synchronous
     // JNI region write completes. Existing JVM exceptions are never cleared.
     unsafe { write(env, offsets, 0, count as jint, out.as_ptr()) };
@@ -202,6 +226,46 @@ mod marker_tests {
             assert_eq!(offsets[i] & 0x6000, expected[i]);
         }
     }
+    #[test]
+    fn fused_marks_match_two_stage_reference_at_all_prefixes() {
+        let marker: Vec<u16> = "END".encode_utf16().collect();
+        let mut input: Vec<u16> = "END\r\nEND \t\nEND\u{a0}\nEND-x\nEN\nEND\nEND".encode_utf16().collect();
+        input.extend([0xd800, 13, 0xdc00, 10, 10, 13]);
+        for len in 0..=input.len() {
+            let mut expected = [0i16; MAX_CHARS];
+            let mut actual = expected;
+            let count = delimiters(&input[..len], &mut expected).unwrap();
+            mark_lines(&input[..len], &mut expected[..count], &marker);
+            assert_eq!(delimiters_marked(&input[..len], &mut actual, &marker), Some(count));
+            assert_eq!(actual, expected);
+        }
+    }
+
+    #[test]
+    fn fused_marks_match_dense_sparse_and_malformed_utf16() {
+        let mut seed = 9u64;
+        for len in [0, 1, 3, 4, 5, 127, 1024, MAX_CHARS] {
+            for density in [1, 2, 7, 64, 1024] {
+                let input: Vec<u16> = (0..len).map(|i| {
+                    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    if i % density == 0 { if i % 2 == 0 { 13 } else { 10 } }
+                    else { (seed >> 32) as u16 }
+                }).collect();
+                for marker in [&[65u16][..], &[0xd800, 0xdc00][..], &[13u16; MAX_MARKER][..]] {
+                    let mut expected = [0i16; MAX_CHARS];
+                    let mut actual = expected;
+                    let count = delimiters(&input, &mut expected).unwrap();
+                    mark_lines(&input, &mut expected[..count], marker);
+                    assert_eq!(delimiters_marked(&input, &mut actual, marker), Some(count));
+                    assert_eq!(actual, expected);
+                }
+            }
+        }
+        assert_eq!(delimiters_marked(&[10], &mut [], &[65]), None);
+        assert_eq!(delimiters_marked(&[10], &mut [0], &[]), None);
+        assert_eq!(delimiters_marked(&[10], &mut [0], &[65; MAX_MARKER+1]), None);
+    }
+
     #[test]
     fn all_ascii_suffixes_and_last_offset() {
         for c in 0..=127u16 {
