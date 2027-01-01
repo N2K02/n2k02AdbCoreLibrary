@@ -1,8 +1,11 @@
 //! Stateless safe UTF-16 delimiter indexer for the existing authenticated ADB shell framing.
-//! Uses only JNI array-region functions. No transport, crypto, marker matching or native handles.
+//! Bounded delimiter and complete-line marker classification. No transport, crypto or native handles.
 #![cfg_attr(not(test), no_std)]
 #![deny(unsafe_op_in_unsafe_fn)]
 const MAX_CHARS: usize = 8192;
+const MAX_MARKER: usize = 256;
+const MISMATCH: i16 = 0x2000;
+const MATCH: i16 = 0x4000;
 const ONES: u64 = 0x0001000100010001;
 const HIGHS: u64 = 0x8000800080008000;
 const CR: u64 = 0x000d000d000d000d;
@@ -41,6 +44,27 @@ fn delimiters(input: &[u16], out: &mut [i16]) -> Option<usize> {
 }
 
 
+// Complete lines can be classified within the existing chunk scan. Partial
+// lines and non-ASCII trailing whitespace are handled by the JVM's exact
+// Unicode predicate; no platform Unicode table is duplicated.
+fn classify(line: &[u16], marker: &[u16]) -> i16 {
+    let Some(tail) = line.strip_prefix(marker) else { return MISMATCH };
+    for &c in tail {
+        if c > 0x7f { return 0; }
+        if !matches!(c, 9..=13 | 0x1c..=0x20) { return MISMATCH; }
+    }
+    MATCH
+}
+
+fn mark_lines(input: &[u16], offsets: &mut [i16], marker: &[u16]) {
+    let mut start = 0;
+    for offset in offsets {
+        let end = *offset as usize;
+        *offset |= classify(&input[start..end], marker);
+        start = end + 1;
+    }
+}
+
 use jni_sys::{JNIEnv, jcharArray, jclass, jint, jshortArray};
 
 /// Raw JNI bindings avoid loading a second runtime or a high-level parsing library.
@@ -50,6 +74,21 @@ use jni_sys::{JNIEnv, jcharArray, jclass, jint, jshortArray};
 pub unsafe extern "system" fn Java_dev_n2k02_adb_core_NativeDelimiterScan_nativeScan(
     env: *mut JNIEnv, _: jclass, input: jcharArray, n: jint, offsets: jshortArray,
 ) -> jint {
+    // SAFETY: same live JVM arguments as this entry; null selects plain offsets.
+    unsafe { scan_impl(env, input, n, offsets, core::ptr::null_mut()) }
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn Java_dev_n2k02_adb_core_NativeDelimiterScan_nativeScanMarked(
+    env: *mut JNIEnv, _: jclass, input: jcharArray, n: jint, offsets: jshortArray, marker: jcharArray,
+) -> jint {
+    if marker.is_null() { return -1; }
+    // SAFETY: JVM passes live array references, validated in scan_impl.
+    unsafe { scan_impl(env, input, n, offsets, marker) }
+}
+
+unsafe fn scan_impl(env: *mut JNIEnv, input: jcharArray, n: jint, offsets: jshortArray,
+    marker: jcharArray) -> jint {
     if env.is_null() || input.is_null() || offsets.is_null() || !(1..=MAX_CHARS as jint).contains(&n) {
         return -1;
     }
@@ -71,6 +110,15 @@ pub unsafe extern "system" fn Java_dev_n2k02_adb_core_NativeDelimiterScan_native
     let output_len = unsafe { length(env, offsets) };
     if unsafe { exception(env) } || n > input_len || n > output_len { return -1; }
 
+    let mut marker_chars = [0_u16; MAX_MARKER];
+    let marker_len = if marker.is_null() { 0 } else {
+        // SAFETY: valid JVM array reference and bounded initialized local storage.
+        let m = unsafe { length(env, marker) };
+        if unsafe { exception(env) } || !(1..=MAX_MARKER as jint).contains(&m) { return -1; }
+        unsafe { read(env, marker, 0, m, marker_chars.as_mut_ptr()) };
+        if unsafe { exception(env) } { return -1; }
+        m as usize
+    };
     let len = n as usize;
     let mut chars = [0_u16; MAX_CHARS];
     let mut out = [0_i16; MAX_CHARS];
@@ -79,6 +127,7 @@ pub unsafe extern "system" fn Java_dev_n2k02_adb_core_NativeDelimiterScan_native
     unsafe { read(env, input, 0, n, chars.as_mut_ptr()) };
     if unsafe { exception(env) } { return -1; }
     let Some(count) = delimiters(&chars[..len], &mut out[..len]) else { return -1 };
+    if marker_len != 0 { mark_lines(&chars[..len], &mut out[..count], &marker_chars[..marker_len]); }
     // SAFETY: scanner count <= validated len; out is live until synchronous
     // JNI region write completes. Existing JVM exceptions are never cleared.
     unsafe { write(env, offsets, 0, count as jint, out.as_ptr()) };
@@ -131,5 +180,38 @@ mod tests {
         check(&[13;MAX_CHARS]);check(&[10;MAX_CHARS]);check(&[0xD800;MAX_CHARS]);
         assert!(delimiters(&[0;MAX_CHARS+1],&mut [0;MAX_CHARS+1]).is_none());
         assert!(delimiters(&[10;3],&mut [0;2]).is_none());
+    }
+}
+
+
+#[cfg(test)]
+mod marker_tests {
+    use super::*;
+    #[test]
+    fn classify_complete_segments_and_leave_unicode_to_jvm() {
+        let input: Vec<u16> = "END\r\nEND \t\nEND\u{a0}\nEND-x\nEN\nEND\nEND".encode_utf16().collect();
+        let marker: Vec<u16> = "END".encode_utf16().collect();
+        let mut offsets = [0i16; MAX_CHARS];
+        let n = delimiters(&input, &mut offsets).unwrap();
+        let original = offsets;
+        mark_lines(&input, &mut offsets[..n], &marker);
+        assert_eq!(n, 7);
+        let expected = [MATCH, MISMATCH, MATCH, 0, MISMATCH, MISMATCH, MATCH];
+        for i in 0..n {
+            assert_eq!(offsets[i] & 0x1fff, original[i]);
+            assert_eq!(offsets[i] & 0x6000, expected[i]);
+        }
+    }
+    #[test]
+    fn all_ascii_suffixes_and_last_offset() {
+        for c in 0..=127u16 {
+            assert_eq!(classify(&[65,c], &[65]), if matches!(c,9..=13|0x1c..=0x20){MATCH}else{MISMATCH});
+        }
+        let mut input = [65u16; MAX_CHARS]; input[MAX_CHARS-1]=10;
+        let mut offsets=[0i16;MAX_CHARS];
+        let n=delimiters(&input,&mut offsets).unwrap();
+        mark_lines(&input,&mut offsets[..n], &[65]);
+        assert_eq!(offsets[0]&0x1fff,8191);
+        assert_eq!(offsets[0]&0x6000,MISMATCH);
     }
 }

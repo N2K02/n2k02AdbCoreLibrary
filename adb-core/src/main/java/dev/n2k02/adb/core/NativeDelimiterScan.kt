@@ -15,6 +15,17 @@ internal object NativeDelimiterScan {
 
     @JvmStatic private external fun nativeScan(input: CharArray, count: Int, offsets: ShortArray): Int
 
+    @JvmStatic private external fun nativeScanMarked(input: CharArray, count: Int, offsets: ShortArray, marker: CharArray): Int
+
+    /** Offset low 13 bits; high bits classify complete lines for this marker.
+     * Zero classification means the reader must use its managed predicate. */
+    fun scanMarked(input: CharArray, count: Int, offsets: ShortArray, marker: CharArray): Int {
+        if (!enabled || marker.size !in 1..256 || count !in 1..8192 || count > input.size || count > offsets.size) return -1
+        return try {
+            nativeScanMarked(input, count, offsets, marker).takeIf { it in 0..count } ?: -1
+        } catch (_: LinkageError) { -1 } catch (_: SecurityException) { -1 }
+    }
+
     fun scan(input: CharArray, count: Int, offsets: ShortArray): Int {
         if (!enabled || count !in 1..8192 || count > input.size || count > offsets.size) return -1
         return try {

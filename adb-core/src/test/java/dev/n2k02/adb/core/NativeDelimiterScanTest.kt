@@ -64,6 +64,32 @@ class NativeDelimiterScanTest {
         }
     }
 
+    @Test fun markedOffsetsAndActualReaderParityForCompleteAndPartialLines() {
+        requireNative()
+        val data = "END\r\nEND \t\nEND\u00a0\nEND-x\nEN\nEND\nEND".toCharArray()
+        val offsets = ShortArray(data.size)
+        val n = NativeDelimiterScan.scanMarked(data, data.size, offsets, "END".toCharArray())
+        assertEquals(7,n)
+        assertEquals(data.indices.filter { data[it] == '\r' || data[it] == '\n' },
+            offsets.take(n).map { it.toInt() and 0x1fff })
+        assertEquals(listOf(0x4000,0x2000,0x4000,0,0x2000,0x2000,0x4000),
+            offsets.take(n).map { it.toInt() and 0x6000 })
+        assertEquals(-1,NativeDelimiterScan.scanMarked(data,data.size,offsets,CharArray(257)))
+        val body = buildString {
+            repeat(1000) { append("fixture $it\r\n$end-invalid\n") }
+            append("x".repeat(9000)); append("\n")
+        }
+        for (size in listOf(1024,1025,2048,8192)) {
+            val fixture="p".repeat(size-3)+"\r\n$begin \t\n"+body+"$end\u2003\r\n$begin\nnext\n$end"
+            val actual=ShellResponseReader(StringReader(fixture),bufferSize=size)
+            val managed=ShellResponseReader(StringReader(fixture),bufferSize=size,useNativeScanner=false)
+            assertEquals(managed.response(begin,end),actual.response(begin,end))
+            assertEquals(managed.response(begin,end),actual.response(begin,end))
+            assertTrue(actual.nativeMarkerCountForTesting()>0)
+            assertEquals(0L,managed.nativeMarkerCountForTesting())
+        }
+    }
+
     @Test fun nativeBoundAndFallbackBothFailClosedWithoutPartialOutput() {
         requireNative()
         val large = "$begin\n" + "x".repeat(10_000) + "\n$end"
