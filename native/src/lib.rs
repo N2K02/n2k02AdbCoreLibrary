@@ -112,6 +112,37 @@ unsafe fn scan_impl(env: *mut JNIEnv, input: jcharArray, n: jint, offsets: jshor
     if env.is_null() || input.is_null() || offsets.is_null() || !(1..=MAX_CHARS as jint).contains(&n) {
         return -1;
     }
+    // Only reserve the scratch capacity needed for this scan. Separate
+    // non-inlined frames avoid reserving the largest stack on every call.
+    // SAFETY: the JNI entry supplied live references and n is validated.
+    unsafe {
+        if n <= 2048 {
+            scan_scratch::<2048>(env, input, n, offsets, marker)
+        } else if n <= 4096 {
+            scan_scratch::<4096>(env, input, n, offsets, marker)
+        } else {
+            scan_scratch::<MAX_CHARS>(env, input, n, offsets, marker)
+        }
+    }
+}
+
+#[inline(never)]
+unsafe fn scan_scratch<const CAPACITY: usize>(
+    env: *mut JNIEnv, input: jcharArray, n: jint, offsets: jshortArray, marker: jcharArray,
+) -> jint {
+    let mut chars = [0_u16; CAPACITY];
+    let mut out = [0_i16; CAPACITY];
+    // SAFETY: same live JNI arguments; scratch is initialized, separate and
+    // exclusively borrowed until the synchronous JNI copy completes.
+    unsafe { scan_regions(env, input, n, offsets, marker, &mut chars, &mut out) }
+}
+
+#[inline(never)]
+unsafe fn scan_regions(
+    env: *mut JNIEnv, input: jcharArray, n: jint, offsets: jshortArray, marker: jcharArray,
+    chars: &mut [u16], out: &mut [i16],
+) -> jint {
+    if n <= 0 || n as usize > chars.len() || n as usize > out.len() { return -1; }
     // SAFETY: JNI entry is invoked by JVM with a live per-thread JNIEnv. No
     // references/pointers are retained across calls. Null table fails safely.
     let Some(fns) = (unsafe { (*env).as_ref() }) else { return -1 };
@@ -140,8 +171,7 @@ unsafe fn scan_impl(env: *mut JNIEnv, input: jcharArray, n: jint, offsets: jshor
         m as usize
     };
     let len = n as usize;
-    let mut chars = [0_u16; MAX_CHARS];
-    let mut out = [0_i16; MAX_CHARS];
+
     // SAFETY: validated n is positive, <= both Java arrays and MAX_CHARS;
     // chars.as_mut_ptr points to writable initialized storage for n code units.
     unsafe { read(env, input, 0, n, chars.as_mut_ptr()) };

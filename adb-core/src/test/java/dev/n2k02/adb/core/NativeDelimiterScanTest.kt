@@ -44,6 +44,24 @@ class NativeDelimiterScanTest {
         assertEquals(-1, NativeDelimiterScan.scan(CharArray(1), -1, ShortArray(1)))
     }
 
+    @Test fun nativeScratchTiersPreserveExactPrefixAndUnusedOutput() {
+        requireNative()
+        val marker = "END".toCharArray()
+        for (n in listOf(1, 1024, 2047, 2048, 2049, 4095, 4096, 4097, 8191, 8192)) {
+            val data = CharArray(8192) { i -> "END \t\r\n"[i % 7] }
+            val expected = data.indices.take(n).filter { data[it] == '\r' || data[it] == '\n' }
+            val plain = ShortArray(8192) { -1 }
+            val marked = plain.copyOf()
+            val count = NativeDelimiterScan.scan(data, n, plain)
+            assertEquals(expected.size, count)
+            assertEquals(expected, plain.take(count).map { it.toInt() })
+            assertEquals(count, NativeDelimiterScan.scanMarked(data, n, marked, marker))
+            assertEquals(expected, marked.take(count).map { it.toInt() and 0x1fff })
+            assertTrue(plain.drop(count).all { it == (-1).toShort() })
+            assertTrue(marked.drop(count).all { it == (-1).toShort() })
+        }
+    }
+
     @Test fun nativeReaderMatchesKotlinFallbackOnLargeUnicodeFramesAndReadAhead() {
         requireNative()
         val random = Random(9081)
