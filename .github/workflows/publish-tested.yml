@@ -1,0 +1,80 @@
+name: Publish tested ADB core bytes
+on:
+  workflow_call:
+    inputs:
+      publish_mode:
+        required: true
+        type: string
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      packages: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: adb-core-validated-package
+          path: validated-package
+      - name: Publish only exact tested artifacts and verify remote bytes
+        env:
+          MODE: ${{ inputs.publish_mode }}
+          GITHUB_TOKEN: ${{ github.token }}
+          GITHUB_ACTOR: ${{ github.actor }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = N2K02/n2k02AdbCoreLibrary
+          test "$GITHUB_EVENT_NAME" = push
+          case "$MODE" in
+            stable)
+              test "$GITHUB_REF_NAME" = main
+              VERSION="0.1.${GITHUB_RUN_NUMBER}"
+              ;;
+            experimental)
+              test "$GITHUB_REF_NAME" = experimental-rust-frame
+              VERSION="0.1.0-exp-${GITHUB_SHA:0:12}"
+              ;;
+            *) exit 1 ;;
+          esac
+          cd validated-package
+          test "$(cat source-head)" = "$GITHUB_SHA"
+          files=("adb-core-$VERSION.pom" "adb-core-$VERSION.aar" "adb-core-$VERSION-sources.jar" "adb-core-$VERSION.module")
+          for file in "${files[@]}"; do test -s "$file"; done
+          sha256sum "adb-core-$VERSION.aar" "adb-core-$VERSION.pom" "adb-core-$VERSION.module" "adb-core-$VERSION-sources.jar" > actual.sha256
+          cmp actual.sha256 verified.sha256
+          base="https://maven.pkg.github.com/N2K02/n2k02AdbCoreLibrary/dev/n2k02/adb-core/$VERSION"
+          downloaded=$(mktemp)
+          trap 'rm -f "$downloaded"' EXIT
+          get() {
+            curl --disable --silent --show-error --location --proto '=https' --proto-redir '=https' --max-redirs 5 \
+              --connect-timeout 15 --max-time 120 --user "$GITHUB_ACTOR:$GITHUB_TOKEN" \
+              --output "$downloaded" --write-out '%{http_code}' "$base/$1"
+          }
+          missing=()
+          # Never overwrite an existing coordinate. First check every existing
+          # payload before uploading any missing file from the tested artifact.
+          for file in "${files[@]}"; do
+            status="$(get "$file")"
+            case "$status" in
+              200) cmp "$file" "$downloaded" ;;
+              404) missing+=("$file") ;;
+              *) echo "Package check failed: HTTP $status" >&2; exit 1 ;;
+            esac
+          done
+          for file in "${missing[@]}"; do
+            status="$(curl --disable --fail --silent --show-error --proto '=https' \
+              --connect-timeout 15 --max-time 120 --user "$GITHUB_ACTOR:$GITHUB_TOKEN" \
+              --upload-file "$file" --output "$downloaded" --write-out '%{http_code}' "$base/$file")"
+            case "$status" in 200|201|204) ;; *) exit 1 ;; esac
+          done
+          for file in "${files[@]}"; do
+            confirmed=false
+            for attempt in $(seq 1 6); do
+              status="$(get "$file")"
+              if [ "$status" = 200 ]; then cmp "$file" "$downloaded"; confirmed=true; break; fi
+              test "$status" = 404
+              sleep 5
+            done
+            test "$confirmed" = true
+          done
+          echo "Verified published dev.n2k02:adb-core:$VERSION with $(sha256sum "adb-core-$VERSION.aar" | cut -d ' ' -f1)" >> "$GITHUB_STEP_SUMMARY"

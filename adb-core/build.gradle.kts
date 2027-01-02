@@ -5,10 +5,14 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
     id("maven-publish")
 }
+val generatedFrameJni = layout.buildDirectory.dir("generated/adb-frame-jni")
 android {
     namespace = "dev.n2k02.adb.core"
     compileSdk { version = release(37) { minorApiLevel = 2 } }
-    defaultConfig { minSdk = 26 }
+    defaultConfig { minSdk = 26; consumerProguardFiles("consumer-rules.pro") }
+    sourceSets.getByName("main").jniLibs.srcDir(generatedFrameJni.get().asFile)
+    // Native libraries are stripped by the reproducible Rust build; keep exact bytes.
+    packaging.jniLibs.keepDebugSymbols += "**/libadb_frame_scan.so"
     buildFeatures { compose = true }
     publishing { singleVariant("release") { withSourcesJar() } }
     compileOptions {
@@ -86,3 +90,25 @@ tasks.matching { it.name == "preBuild" || it.name == "check" }.configureEach {
 // Synthetic, same-input parser benchmark evidence belongs in CI logs. Timings
 // are observations, not scheduler-sensitive pass/fail performance thresholds.
 tasks.withType<Test>().configureEach { testLogging { showStandardStreams = true } }
+
+val verifyNativeFrameLibs = tasks.register("verifyNativeFrameLibs") {
+    group = "verification"
+    description = "Require all four pinned native scanner ABI libraries for release assembly"
+    doLast {
+        for (abi in listOf("armeabi-v7a", "arm64-v8a", "x86", "x86_64")) {
+            val binary = generatedFrameJni.get().file("$abi/libadb_frame_scan.so").asFile
+            check(binary.isFile && binary.length() > 0L) { "Missing $abi scanner. Run bash scripts/build-native.sh first." }
+        }
+    }
+}
+tasks.matching { it.name == "preReleaseBuild" }.configureEach {
+    dependsOn(verifyNativeFrameLibs)
+}
+// Local unit tests can exercise Kotlin fallback without Rust. CI passes the
+// exact same host JNI binary to Robolectric/JVM and requires real execution.
+providers.gradleProperty("adbNativeHostLib").orNull?.let { directory ->
+    tasks.withType<Test>().configureEach {
+        systemProperty("java.library.path", project.file(directory).absolutePath)
+        systemProperty("adb.frame.native.required", "true")
+    }
+}

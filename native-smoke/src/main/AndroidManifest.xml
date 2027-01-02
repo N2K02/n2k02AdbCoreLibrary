@@ -1,0 +1,5 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application android:theme="@android:style/Theme.Material.Light.NoActionBar" android:label="ADB frame smoke">
+        <activity android:name="dev.n2k02.adb.core.FrameSmokeActivity" android:exported="true" />
+    </application>
+</manifest>
